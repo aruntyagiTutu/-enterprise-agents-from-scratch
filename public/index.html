@@ -9,7 +9,7 @@
     --bg: #f6f5f1; --panel: #ffffff; --ink: #1d2433; --muted: #6b7280; --line: #e5e3dc;
     --brand: #2563eb; --user: #dbeafe; --user-ink: #1e3a8a;
     --bot: #f1f0eb; --sys: #ede9fe; --sys-ink: #5b21b6; --asst: #dcfce7; --asst-ink: #166534;
-    --err: #fee2e2; --err-ink: #991b1b;
+    --err: #fee2e2; --err-ink: #991b1b; --tool: #ffedd5; --tool-ink: #9a3412;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
@@ -47,6 +47,12 @@
   .msg.system { background: var(--sys); } .msg.system .role { color: var(--sys-ink); }
   .msg.user { background: var(--user); } .msg.user .role { color: var(--user-ink); }
   .msg.assistant { background: var(--asst); } .msg.assistant .role { color: var(--asst-ink); }
+  .msg.tool, .msg.toolcall { background: var(--tool); } .msg.tool .role, .msg.toolcall .role { color: var(--tool-ink); }
+  .msg code { font: 13px/1.4 ui-monospace, Menlo, monospace; }
+  .call { border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .call h2 { font-size: 15px; margin: 0; }
+  .label { font: 600 12px/1 ui-monospace, Menlo, monospace; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-top: 4px; }
+  .chip { align-self: flex-start; background: var(--tool); color: var(--tool-ink); border-radius: 8px; padding: 4px 10px; font: 13px ui-monospace, Menlo, monospace; }
   .hint { color: var(--muted); font-size: 14px; }
   @media (max-width: 800px) { .app { grid-template-columns: 1fr; height: auto; } .panel { height: 80vh; } }
 </style>
@@ -70,7 +76,7 @@
   <section class="panel">
     <header>
       <h1>🔍 What the LLM received</h1>
-      <span class="sub">last request only</span>
+      <span class="sub">every LLM call in the last turn</span>
     </header>
     <div class="inspector" id="inspector">
       <p class="hint">Send a message. You'll see exactly what our code sent to the LLM: this is ALL the model knows.</p>
@@ -92,19 +98,39 @@
     return el;
   }
 
+  function showMessage(parent, m) {
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      for (const c of m.tool_calls) {
+        const box = add(parent, "div", "msg toolcall");
+        add(box, "div", "role", "assistant → tool call");
+        add(box, "code", "", `${c.function.name}(${c.function.arguments})   id: ${c.id}`);
+      }
+      if (m.content) showMessage(parent, { role: "assistant", content: m.content });
+      return;
+    }
+    const box = add(parent, "div", "msg " + m.role);
+    add(box, "div", "role", m.role === "tool" ? "tool result" : m.role);
+    if (m.role === "tool") add(box, "code", "", `${m.content}   for: ${m.tool_call_id}`);
+    else box.append(m.content ?? "");
+  }
+
   function showInspector(data) {
     inspectorEl.replaceChildren();
-    const stats = add(inspectorEl, "div", "stats");
-    for (const [label, value] of [["messages sent", data.sent.length], ["tokens in", data.inputTokens], ["tokens out", data.outputTokens], ["finish", data.finishReason]]) {
-      const s = add(stats, "span", "stat");
-      add(s, "b", "", String(value ?? "–"));
-      s.append(" " + label);
-    }
-    for (const m of data.sent) {
-      const box = add(inspectorEl, "div", "msg " + m.role);
-      add(box, "div", "role", m.role);
-      box.append(m.content);
-    }
+    const calls = data.calls ?? [];
+    calls.forEach((call, i) => {
+      const box = add(inspectorEl, "div", "call");
+      add(box, "h2", "", `LLM call ${i + 1} of ${calls.length}` + (call.tools ? "  ·  tools sent ✓" : ""));
+      const stats = add(box, "div", "stats");
+      for (const [label, value] of [["messages sent", call.sent.length], ["tokens in", call.inputTokens], ["tokens out", call.outputTokens], ["finish", call.finishReason]]) {
+        const s = add(stats, "span", "stat");
+        add(s, "b", "", String(value ?? "–"));
+        s.append(" " + label);
+      }
+      add(box, "div", "label", "Sent to the LLM");
+      for (const m of call.sent) showMessage(box, m);
+      add(box, "div", "label", "LLM replied");
+      showMessage(box, call.reply);
+    });
   }
 
   $("form").addEventListener("submit", async (e) => {
@@ -121,8 +147,13 @@
       const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      thinking.textContent = data.text;
-      add(chatEl, "div", "meta bot", `${data.inputTokens} tokens in · ${data.outputTokens} out`);
+      const calls = data.calls ?? [];
+      for (const c of calls.flatMap((call) => call.reply.tool_calls ?? [])) {
+        chatEl.insertBefore(Object.assign(document.createElement("div"), { className: "chip", textContent: `🔧 ${c.function.name}(${c.function.arguments})` }), thinking);
+      }
+      thinking.textContent = data.text || "(no text: the model asked to call a tool, see the panel →)";
+      const tokIn = calls.reduce((n, c) => n + (c.inputTokens ?? 0), 0), tokOut = calls.reduce((n, c) => n + (c.outputTokens ?? 0), 0);
+      add(chatEl, "div", "meta bot", `${calls.length} LLM call${calls.length === 1 ? "" : "s"} · ${tokIn} tokens in · ${tokOut} out`);
       showInspector(data);
     } catch (err) {
       thinking.remove();

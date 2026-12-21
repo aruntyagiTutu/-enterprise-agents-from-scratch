@@ -1,13 +1,20 @@
 // Talk to any LLM with plain fetch. No SDK.
 //
 // Ollama, Gemini, Groq and xAI Grok all accept the same "OpenAI-style" chat request:
-//   POST <url>   { model, messages: [{ role, content }, ...] }
+//   POST <url>   { model, messages: [{ role, content }, ...], tools?: [...] }
 // So switching providers = changing the URL, the API key and the model name. That's it.
 
-export type Message = {
-  role: "system" | "user" | "assistant";
-  content: string;
+// A tool call the model ASKS us to make. `arguments` is a JSON *string* written by the model.
+export type ToolCall = {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
 };
+
+export type Message =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: ToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 const PROVIDERS = {
   ollama: {
@@ -40,18 +47,18 @@ if (PROVIDER !== "ollama" && !provider.apiKey) throw new Error(`Missing API key 
 
 export const MODEL = process.env.LLM_MODEL ?? provider.model;
 
-// The last messages we sent, so the web viewer can show "what the LLM received".
-export let lastRequest: Message[] = [];
+// Every LLM call made during the current chat turn, so the web viewer can show
+// "what the LLM received" (and what it sent back) for each one. server.ts clears it per turn.
+export const callLog: { sent: Message[]; tools: boolean; reply: Message; finishReason: string; inputTokens: number; outputTokens: number }[] = [];
 
-export async function chat(messages: Message[]) {
-  lastRequest = messages;
+export async function chat(messages: Message[], tools?: object[]) {
   const response = await fetch(provider.url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${provider.apiKey}`,
     },
-    body: JSON.stringify({ model: MODEL, messages }),
+    body: JSON.stringify({ model: MODEL, messages, ...(tools?.length ? { tools } : {}) }),
   });
 
   if (!response.ok) {
@@ -59,10 +66,24 @@ export async function chat(messages: Message[]) {
   }
 
   const data = await response.json();
-  return {
-    text: data.choices[0].message.content as string,
-    finishReason: data.choices[0].finish_reason as string, // "stop" | "length" | "content_filter"
+  const choice = data.choices[0];
+  const toolCalls: ToolCall[] = (choice.message.tool_calls ?? []).map((c: ToolCall, i: number) => ({
+    ...c,
+    id: c.id || `call_${Date.now()}_${i}`, // some providers leave the id empty
+  }));
+  // The assistant's reply exactly as we must store it in history
+  const message: Message = toolCalls.length
+    ? { role: "assistant", content: choice.message.content ?? null, tool_calls: toolCalls }
+    : { role: "assistant", content: choice.message.content ?? "" };
+
+  const result = {
+    text: (choice.message.content ?? "") as string,
+    toolCalls, // [] unless the model asked us to run a tool
+    message,
+    finishReason: choice.finish_reason as string, // "stop" | "tool_calls" | "length" | ...
     inputTokens: data.usage?.prompt_tokens as number,
     outputTokens: data.usage?.completion_tokens as number,
   };
+  callLog.push({ sent: [...messages], tools: !!tools?.length, reply: message, finishReason: result.finishReason, inputTokens: result.inputTokens, outputTokens: result.outputTokens });
+  return result;
 }

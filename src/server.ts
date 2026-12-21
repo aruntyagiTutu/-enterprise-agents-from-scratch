@@ -4,7 +4,7 @@
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import * as agentFile from "./agent.js";
-import { lastRequest, MODEL, PROVIDER } from "./llm.js";
+import { callLog, MODEL, PROVIDER } from "./llm.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const PAGE = new URL("../public/index.html", import.meta.url);
@@ -32,8 +32,9 @@ http
       }
       if (req.method === "POST" && req.url === "/api/chat") {
         const { message } = await readBody(req);
+        callLog.length = 0; // collect every LLM call made during this turn
         const result = await agentFile.agent(message);
-        return sendJson(res, 200, { ...result, sent: lastRequest });
+        return sendJson(res, 200, { ...result, calls: callLog });
       }
       if (req.method === "POST" && req.url === "/api/reset") {
         // resetMemory only exists once agent.ts has memory (Step 3+)
