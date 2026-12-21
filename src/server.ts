@@ -1,0 +1,51 @@
+// Tiny web server: serves the chat page and passes messages to agent.ts.
+// Plumbing only. You don't need to read this to follow the series.
+
+import http from "node:http";
+import { readFile } from "node:fs/promises";
+import * as agentFile from "./agent.js";
+import { lastRequest, MODEL, PROVIDER } from "./llm.js";
+
+const PORT = Number(process.env.PORT ?? 3000);
+const PAGE = new URL("../public/index.html", import.meta.url);
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(data));
+}
+
+async function readBody(req: http.IncomingMessage) {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  return body ? JSON.parse(body) : {};
+}
+
+http
+  .createServer(async (req, res) => {
+    try {
+      if (req.method === "GET" && req.url === "/") {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        return res.end(await readFile(PAGE));
+      }
+      if (req.method === "GET" && req.url === "/api/info") {
+        return sendJson(res, 200, { provider: PROVIDER, model: MODEL });
+      }
+      if (req.method === "POST" && req.url === "/api/chat") {
+        const { message } = await readBody(req);
+        const result = await agentFile.agent(message);
+        return sendJson(res, 200, { ...result, sent: lastRequest });
+      }
+      if (req.method === "POST" && req.url === "/api/reset") {
+        // resetMemory only exists once agent.ts has memory (Step 3+)
+        const reset = (agentFile as Record<string, unknown>).resetMemory;
+        if (typeof reset === "function") reset();
+        return sendJson(res, 200, { ok: true });
+      }
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  })
+  .listen(PORT, () => {
+    console.log(`ShopAssist → http://localhost:${PORT}   (${PROVIDER} · ${MODEL})`);
+  });
