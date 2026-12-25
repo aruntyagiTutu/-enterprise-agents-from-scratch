@@ -49,6 +49,7 @@ Small local models are less capable than hosted ones, especially for tool callin
 |---|---|---|
 | `s1-ep01` | Chatbot with a persona and memory | LLM call, system prompt, conversation memory, token usage, switchable LLM provider |
 | `s1-ep02` | ShopAssist looks up an order | First tool (`get_order_status`): tool definitions, tool calls, the 2-call round trip, validating tool inputs |
+| `s1-ep03` | ShopAssist solves multi-step tasks | The agent loop (ReAct: think → act → observe), chained tools, `MAX_STEPS`, tool crashes as observations |
 
 Check out any episode:
 
@@ -63,7 +64,8 @@ src/
   agent.ts        ← the agent. This is the file each episode changes.
   llm.ts          chat(): one fetch call to the LLM picked in .env
   config.ts       system prompt, memory size
-  orders.ts       fake order database + getOrderStatus() (Ep 2)
+  orders.ts       fake order database + order/return functions
+  tools.ts        tool definitions + runTool() (Ep 3)
   server.ts       tiny web server (plumbing)
 public/
   index.html      chat page + "What the LLM received" panel (plumbing)

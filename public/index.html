@@ -100,12 +100,12 @@
 
   function showMessage(parent, m) {
     if (m.role === "assistant" && m.tool_calls?.length) {
+      if (m.content) showMessage(parent, { role: "assistant", content: m.content }); // the "think" sentence
       for (const c of m.tool_calls) {
         const box = add(parent, "div", "msg toolcall");
         add(box, "div", "role", "assistant → tool call");
         add(box, "code", "", `${c.function.name}(${c.function.arguments})   id: ${c.id}`);
       }
-      if (m.content) showMessage(parent, { role: "assistant", content: m.content });
       return;
     }
     const box = add(parent, "div", "msg " + m.role);
