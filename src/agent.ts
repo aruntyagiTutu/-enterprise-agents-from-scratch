@@ -1,8 +1,8 @@
-// ShopAssist agent (end of Ep 3): the agent loop.
-// THINK → ACT → OBSERVE until the model is done, with a MAX_STEPS safety exit
-// and tool crashes turned into observations.
+// ShopAssist agent (end of Ep 4): the agent loop, streamed live.
+// Same THINK → ACT → OBSERVE loop as Ep 3. Now it announces what it's doing (emit)
+// and the Stop button really stops the LLM (signal).
 
-import { chat, type Message } from "./llm.js";
+import { chatStream, type Message, type Emit } from "./llm.js";
 import { SYSTEM_PROMPT, MAX_MESSAGES } from "./config.js";
 import { tools, runTool } from "./tools.js";
 
@@ -10,23 +10,29 @@ const MAX_STEPS = 5;
 
 const history: Message[] = [];
 
-export async function agent(userMessage: string) {
+export async function agent(userMessage: string, emit: Emit = () => {}, signal?: AbortSignal) {
   history.push({ role: "user", content: userMessage });
   trimHistory();
 
   for (let step = 1; step <= MAX_STEPS; step++) {
-    const result = await chat([{ role: "system", content: SYSTEM_PROMPT }, ...history], tools);
+    const result = await chatStream([{ role: "system", content: SYSTEM_PROMPT }, ...history], tools, {
+      onToken: (piece) => emit({ type: "token", text: piece }), // each piece goes straight to the browser
+      onThinking: (piece) => emit({ type: "thinking", text: piece }), // so does the model's reasoning
+      signal, // Stop → abort the LLM request
+    });
     history.push(result.message); // THINK
 
     if (result.toolCalls.length === 0) return result; // exit 1: the model is done
 
     for (const call of result.toolCalls) { // ACT
+      emit({ type: "tool_call", name: call.function.name, args: call.function.arguments });
       let output;
       try {
         output = runTool(call);
       } catch (err) {
         output = { error: `Tool crashed: ${(err as Error).message}` }; // the model sees this, not the customer
       }
+      emit({ type: "tool_result", name: call.function.name, ok: !("error" in output) });
       history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(output) }); // OBSERVE
     }
   }
