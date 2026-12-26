@@ -54,6 +54,14 @@
   .label { font: 600 12px/1 ui-monospace, Menlo, monospace; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-top: 4px; }
   .chip { align-self: flex-start; background: var(--tool); color: var(--tool-ink); border-radius: 8px; padding: 4px 10px; font: 13px ui-monospace, Menlo, monospace; }
   .hint { color: var(--muted); font-size: 14px; }
+  .chip.done::after { content: "  ✓"; color: #166534; font-weight: 700; }
+  .chip.fail::after { content: "  ✗"; color: var(--err-ink); font-weight: 700; }
+  .chip.running { animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .5; } }
+  .bubble.think { align-self: flex-start; background: transparent; border: 1px dashed var(--line); color: var(--muted);
+                  font-size: 13px; font-style: italic; max-height: 4.6em; overflow: hidden; display: flex; flex-direction: column-reverse;
+                  -webkit-mask-image: linear-gradient(transparent, #000 1.6em); mask-image: linear-gradient(transparent, #000 1.6em); }
+  form button.stop { background: #dc2626; border-color: #dc2626; }
   @media (max-width: 800px) { .app { grid-template-columns: 1fr; height: auto; } .panel { height: 80vh; } }
 </style>
 </head>
@@ -69,7 +77,7 @@
     <div class="chat" id="chat"><p class="empty" id="empty">Ask UrbanKart anything…</p></div>
     <form id="form">
       <input id="input" placeholder="Type a message" autocomplete="off" autofocus>
-      <button>Send</button>
+      <button id="send">Send</button>
     </form>
   </section>
 
@@ -133,8 +141,17 @@
     });
   }
 
+  let controller = null; // set while a reply is streaming
+
+  function chip(text, before) {
+    const el = Object.assign(document.createElement("div"), { className: "chip", textContent: text });
+    chatEl.insertBefore(el, before ?? null);
+    return el;
+  }
+
   $("form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (controller) return controller.abort(); // the button says "Stop" while streaming
     const message = $("input").value.trim();
     if (!message) return;
     $("input").value = "";
@@ -143,23 +160,95 @@
     const thinking = add(chatEl, "div", "bubble bot", "…");
     chatEl.scrollTop = chatEl.scrollHeight;
 
-    try {
-      const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }) });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      const calls = data.calls ?? [];
-      for (const c of calls.flatMap((call) => call.reply.tool_calls ?? [])) {
-        chatEl.insertBefore(Object.assign(document.createElement("div"), { className: "chip", textContent: `🔧 ${c.function.name}(${c.function.arguments})` }), thinking);
+    controller = new AbortController();
+    $("send").textContent = "Stop";
+    $("send").classList.add("stop");
+    const started = performance.now();
+    let firstAt = null;          // time to first token
+    let bubble = null;           // the bubble tokens are currently going into
+    let thought = null;          // the "💭 thinking" bubble of the current LLM call
+    let streamed = false;        // did agent.ts emit anything?
+    const chips = [];
+    const seconds = (t) => ((t - started) / 1000).toFixed(1) + " s";
+    const scroll = () => (chatEl.scrollTop = chatEl.scrollHeight);
+
+    const clearDots = () => { if (thinking.isConnected && thinking.textContent === "…") thinking.remove(); };
+
+    function handle(ev) {
+      if (ev.type !== "thinking") thought = null; // next thinking starts a new bubble
+      if (ev.type === "thinking") {
+        streamed = true;
+        firstAt ??= performance.now();
+        clearDots();
+        if (!thought) { thought = add(chatEl, "div", "bubble think"); add(thought, "span", "", "💭 "); bubble = null; }
+        thought.firstChild.textContent += ev.text;
+      } else if (ev.type === "token") {
+        streamed = true;
+        firstAt ??= performance.now();
+        if (!bubble) {
+          clearDots();
+          bubble = add(chatEl, "div", "bubble bot");
+        }
+        bubble.textContent += ev.text;
+      } else if (ev.type === "tool_call") {
+        streamed = true;
+        firstAt ??= performance.now();
+        if (thinking.isConnected && thinking.textContent === "…") thinking.remove();
+        bubble = null; // text after the tool goes into a new bubble
+        chips.push(chip(`🔧 ${ev.name}(${ev.args})`));
+        chips.at(-1).classList.add("running");
+      } else if (ev.type === "tool_result") {
+        const c = chips.findLast((c) => c.classList.contains("running"));
+        if (c) { c.classList.remove("running"); c.classList.add(ev.ok ? "done" : "fail"); }
+      } else if (ev.type === "done") {
+        const calls = ev.calls ?? [];
+        if (!streamed) {
+          // agent.ts didn't stream (Step 1 / Ep 3 code): show everything at the end, like before
+          firstAt = performance.now();
+          for (const c of calls.flatMap((call) => call.reply.tool_calls ?? [])) chip(`🔧 ${c.function.name}(${c.function.arguments})`, thinking).classList.add("done");
+          thinking.textContent = ev.text || "(no text)";
+        } else if (!bubble && ev.text) {
+          add(chatEl, "div", "bubble bot", ev.text); // e.g. the MAX_STEPS fallback
+        }
+        if (thinking.isConnected && thinking.textContent === "…") thinking.remove();
+        const tokIn = calls.reduce((n, c) => n + (c.inputTokens ?? 0), 0), tokOut = calls.reduce((n, c) => n + (c.outputTokens ?? 0), 0);
+        add(chatEl, "div", "meta bot", `first words after ${seconds(firstAt)} · total ${seconds(performance.now())} · ${calls.length} LLM call${calls.length === 1 ? "" : "s"} · ${tokIn} tokens in · ${tokOut} out`);
+        showInspector(ev);
+      } else if (ev.type === "error") {
+        if (thinking.isConnected && thinking.textContent === "…") thinking.remove();
+        add(chatEl, "div", "bubble err", "⚠️ " + ev.error);
       }
-      thinking.textContent = data.text || "(no text: the model asked to call a tool, see the panel →)";
-      const tokIn = calls.reduce((n, c) => n + (c.inputTokens ?? 0), 0), tokOut = calls.reduce((n, c) => n + (c.outputTokens ?? 0), 0);
-      add(chatEl, "div", "meta bot", `${calls.length} LLM call${calls.length === 1 ? "" : "s"} · ${tokIn} tokens in · ${tokOut} out`);
-      showInspector(data);
-    } catch (err) {
-      thinking.remove();
-      add(chatEl, "div", "bubble err", "⚠️ " + err.message);
+      scroll();
     }
-    chatEl.scrollTop = chatEl.scrollHeight;
+
+    try {
+      const res = await fetch("/api/chat/stream", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }), signal: controller.signal,
+      });
+      if (!res.ok) throw new Error((await res.json()).error);
+      // Read our server's SSE stream: "data: {...}\n\n" per event
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const events = buffer.split("\n\n");
+        buffer = events.pop();
+        for (const ev of events) if (ev.startsWith("data: ")) handle(JSON.parse(ev.slice(6)));
+      }
+    } catch (err) {
+      if (thinking.isConnected && thinking.textContent === "…") thinking.remove();
+      if (err.name === "AbortError") {
+        chips.forEach((c) => c.classList.remove("running"));
+        add(chatEl, "div", "meta bot", `⏹ stopped after ${seconds(performance.now())}`);
+      } else add(chatEl, "div", "bubble err", "⚠️ " + err.message);
+    }
+    controller = null;
+    $("send").textContent = "Send";
+    $("send").classList.remove("stop");
+    scroll();
   });
 
   $("reset").addEventListener("click", async () => {
