@@ -61,6 +61,8 @@
   .bubble.think { align-self: flex-start; background: transparent; border: 1px dashed var(--line); color: var(--muted);
                   font-size: 13px; font-style: italic; max-height: 4.6em; overflow: hidden; display: flex; flex-direction: column-reverse;
                   -webkit-mask-image: linear-gradient(transparent, #000 1.6em); mask-image: linear-gradient(transparent, #000 1.6em); }
+  .chip.route { background: var(--sys); color: var(--sys-ink); }
+  .chip.step { background: #dcfce7; color: #166534; }
   form button.stop { background: #dc2626; border-color: #dc2626; }
   @media (max-width: 800px) { .app { grid-template-columns: 1fr; height: auto; } .panel { height: 80vh; } }
 </style>
@@ -197,6 +199,13 @@
         bubble = null; // text after the tool goes into a new bubble
         chips.push(chip(`🔧 ${ev.name}(${ev.args})`));
         chips.at(-1).classList.add("running");
+      } else if (ev.type === "route" || ev.type === "step") {
+        streamed = true;
+        firstAt ??= performance.now();
+        clearDots();
+        bubble = null;
+        const c = ev.type === "route" ? chip(`🧭 ${ev.path}`) : chip(`⚙️ code: ${ev.name}(${ev.args})`);
+        c.classList.add(ev.type);
       } else if (ev.type === "tool_result") {
         const c = chips.findLast((c) => c.classList.contains("running"));
         if (c) { c.classList.remove("running"); c.classList.add(ev.ok ? "done" : "fail"); }

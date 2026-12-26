@@ -51,14 +51,29 @@ export const MODEL = process.env.LLM_MODEL ?? provider.model;
 // "what the LLM received" (and what it sent back) for each one. server.ts clears it per turn.
 export const callLog: { sent: Message[]; tools: boolean; reply: Message; finishReason: string; inputTokens: number; outputTokens: number }[] = [];
 
-export async function chat(messages: Message[], tools?: object[]) {
+// Ep 5: extra options for small, fixed jobs (like the router)
+export type ChatOptions = {
+  json?: boolean; // ask for valid JSON only (response_format)
+  think?: boolean; // false = skip the thinking step (thinking models only)
+  model?: string; // use a different (e.g. smaller) model for this call
+};
+
+// Turning thinking off is provider-specific. Ollama and Gemini accept reasoning_effort "none".
+function extras(options: ChatOptions) {
+  return {
+    ...(options.json ? { response_format: { type: "json_object" } } : {}),
+    ...(options.think === false && (PROVIDER === "ollama" || PROVIDER === "gemini") ? { reasoning_effort: "none" } : {}),
+  };
+}
+
+export async function chat(messages: Message[], tools?: object[], options: ChatOptions = {}) {
   const response = await fetch(provider.url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${provider.apiKey}`,
     },
-    body: JSON.stringify({ model: MODEL, messages, ...(tools?.length ? { tools } : {}) }),
+    body: JSON.stringify({ model: options.model ?? MODEL, messages, ...(tools?.length ? { tools } : {}), ...extras(options) }),
   });
 
   if (!response.ok) {
@@ -99,10 +114,11 @@ export type StreamOptions = {
   onToken?: (piece: string) => void; // the answer, piece by piece
   onThinking?: (piece: string) => void; // the model's reasoning, if it sends it
   signal?: AbortSignal; // abort → the provider stops generating
+  think?: boolean; // Ep 5: false = skip the thinking step
 };
 
 export async function chatStream(messages: Message[], tools: object[] | undefined, options: StreamOptions = {}) {
-  const { onToken = () => {}, onThinking = () => {}, signal } = options;
+  const { onToken = () => {}, onThinking = () => {}, signal, think } = options;
   const response = await fetch(provider.url, {
     method: "POST",
     headers: {
@@ -113,6 +129,7 @@ export async function chatStream(messages: Message[], tools: object[] | undefine
       model: MODEL,
       messages,
       ...(tools?.length ? { tools } : {}),
+      ...extras({ think }),
       stream: true,
       stream_options: { include_usage: true }, // token counts arrive in the LAST chunk
     }),
@@ -195,5 +212,7 @@ export type AgentEvent =
   | { type: "token"; text: string }
   | { type: "thinking"; text: string }
   | { type: "tool_call"; name: string; args: string }
-  | { type: "tool_result"; name: string; ok: boolean };
+  | { type: "tool_result"; name: string; ok: boolean }
+  | { type: "route"; path: string } // Ep 5: which path the router picked
+  | { type: "step"; name: string; args: string }; // Ep 5: a workflow step run by our code
 export type Emit = (event: AgentEvent) => void;
