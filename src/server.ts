@@ -3,8 +3,11 @@
 
 import http from "node:http";
 import { readFile } from "node:fs/promises";
-import * as agentFile from "./agent.js";
-import { callLog, MODEL, PROVIDER } from "./llm.js";
+import { callLog, MODEL, PROVIDER } from "./scratch/llm.js";
+
+// Ep 7: two ShopAssists, one chat page. AGENT=mastra (default) or AGENT=scratch (the hand-built one, Ep 1-6).
+const AGENT = process.env.AGENT === "scratch" ? "scratch" : "mastra";
+const agentFile = AGENT === "scratch" ? await import("./scratch/agent.js") : await import("./mastra/agent.js");
 
 const PORT = Number(process.env.PORT ?? 3000);
 const PAGE = new URL("../public/index.html", import.meta.url);
@@ -28,7 +31,7 @@ http
         return res.end(await readFile(PAGE));
       }
       if (req.method === "GET" && req.url === "/api/info") {
-        return sendJson(res, 200, { provider: PROVIDER, model: MODEL });
+        return sendJson(res, 200, { provider: PROVIDER, model: MODEL, agent: AGENT });
       }
       if (req.method === "POST" && req.url === "/api/chat") {
         const { message } = await readBody(req);
@@ -79,5 +82,5 @@ http
     }
   })
   .listen(PORT, () => {
-    console.log(`ShopAssist → http://localhost:${PORT}   (${PROVIDER} · ${MODEL})`);
+    console.log(`ShopAssist → http://localhost:${PORT}   (${AGENT} agent · ${PROVIDER} · ${MODEL})`);
   });

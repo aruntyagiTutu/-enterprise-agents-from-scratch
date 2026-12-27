@@ -1,5 +1,5 @@
 // Shared settings for ShopAssist.
-// The LLM provider/model is chosen in .env (see src/llm.ts).
+// The LLM provider/model is chosen in .env (see src/scratch/llm.ts and src/mastra/model.ts).
 
 // Max messages (user + assistant) kept in memory.
 // Set to 2 to watch ShopAssist "forget" things.
