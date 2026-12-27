@@ -61,3 +61,10 @@ export function createReturn(orderId: string, item: string, reason: string) {
   const returnId = `RT-${Math.floor(1000 + Math.random() * 9000)}`;
   return { returnId, orderId, item, reason, refund: "5-7 business days after we receive the item", nextStep: "A prepaid return label has been emailed." };
 }
+
+// Ep 6: hand a problem to a human team (billing, damage, complaints). We have no billing tool on purpose:
+// a good plan knows when to hand off. In real life this creates a ticket in the helpdesk system.
+export function createTicket(issue: string) {
+  const ticketId = `HD-${Math.floor(1000 + Math.random() * 9000)}`;
+  return { ticketId, issue, team: "billing & support", reply: "A human colleague will email the customer within 24 hours." };
+}
