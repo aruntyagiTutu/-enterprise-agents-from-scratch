@@ -1,4 +1,6 @@
-// Ep 6 Step 4 (final): reflection. A checklist critic reviews the draft; the writer fixes it. Max 2 rounds.
+// ShopAssist agent (end of Ep 6): a router in front, workflows for the common cases,
+// plan-and-execute + a critic for messages with several problems,
+// and the Ep 4 agent as the safety net for everything else. All paths share one memory.
 
 import { chat, chatStream, type Message, type Emit } from "./llm.js";
 import { SYSTEM_PROMPT, MAX_MESSAGES } from "./config.js";
