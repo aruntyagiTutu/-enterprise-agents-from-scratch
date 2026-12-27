@@ -109,7 +109,7 @@
   const $ = (id) => document.getElementById(id);
   const chatEl = $("chat"), inspectorEl = $("inspector");
 
-  fetch("/api/info").then((r) => r.json()).then((i) => { $("model").textContent = `${i.provider} · ${i.model}`; });
+  fetch("/api/info").then((r) => r.json()).then((i) => { $("model").textContent = `${i.agent ? i.agent + " agent · " : ""}${i.provider} · ${i.model}`; });
 
   function add(parent, tag, cls, text) {
     const el = document.createElement(tag);

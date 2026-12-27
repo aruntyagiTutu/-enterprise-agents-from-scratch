@@ -1,17 +1,25 @@
 {
   "name": "shopassist",
   "version": "0.1.0",
-  "description": "An open-source AI customer support agent, built from scratch, one episode at a time.",
+  "description": "An open-source AI customer support agent, built from scratch (Ep 1-6), then on Mastra (Ep 7+).",
   "private": true,
   "type": "module",
   "license": "MIT",
   "scripts": {
     "start": "tsx watch --env-file=.env src/server.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "studio": "mastra dev"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "mastra": "^1.44.1",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
+  },
+  "dependencies": {
+    "@mastra/core": "^1.91.0",
+    "@mastra/memory": "^1.45.0",
+    "@mastra/observability": "^1.25.3",
+    "zod": "^4.6.7"
   }
 }
