@@ -4,7 +4,7 @@
 // request and response, and put them in the same callLog the page already shows.
 // Plumbing only, prebuilt.
 
-import { callLog, type Message } from "../llm.js";
+import { callLog, type Message } from "../scratch/llm.js";
 
 let installed = false;
 const pending = new Set<Promise<void>>();

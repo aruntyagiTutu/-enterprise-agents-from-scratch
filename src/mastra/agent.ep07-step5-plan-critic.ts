@@ -9,7 +9,7 @@ import { Memory } from "@mastra/memory";
 import { InMemoryStore } from "@mastra/core/storage";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import type { Emit } from "../llm.js";
+import type { Emit } from "../scratch/llm.js";
 import { SYSTEM_PROMPT, MAX_MESSAGES } from "../config.js";
 import { findOrders, getOrderStatus, checkReturnEligibility, createReturn, createTicket } from "../orders.js";
 import { model, noThinking } from "./model.js";

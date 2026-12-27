@@ -3,9 +3,9 @@
 // and the Ep 4 agent as the safety net for everything else. All paths share one memory.
 
 import { chat, chatStream, type Message, type Emit } from "./llm.js";
-import { SYSTEM_PROMPT, MAX_MESSAGES } from "./config.js";
+import { SYSTEM_PROMPT, MAX_MESSAGES } from "../config.js";
 import { tools, runTool } from "./tools.js";
-import { findOrders, checkReturnEligibility, getOrderStatus, createTicket } from "./orders.js";
+import { findOrders, checkReturnEligibility, getOrderStatus, createTicket } from "../orders.js";
 
 const MAX_STEPS = 5;
 

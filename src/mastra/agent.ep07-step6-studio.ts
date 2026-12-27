@@ -1,5 +1,5 @@
 // Ep 7 Step 6 (final): one line, installSpy(), gives us our panel back (see spy.ts), and `npm run studio` opens Mastra Studio.
-// ShopAssist on Mastra (end of Ep 7). Same behaviour as the hand-built agent in ../agent.ts:
+// ShopAssist on Mastra (end of Ep 7). Same behaviour as the hand-built agent in ../scratch/agent.ts:
 // a router in front, workflows for the common cases, plan-and-execute + a critic for messages
 // with several problems, and an agent as the safety net. All paths share one Mastra memory.
 // What changed: Mastra owns the LLM calls, the tool loop, tool checks (zod) and memory.
@@ -11,7 +11,7 @@ import { Memory } from "@mastra/memory";
 import { InMemoryStore } from "@mastra/core/storage";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import type { Emit } from "../llm.js";
+import type { Emit } from "../scratch/llm.js";
 import { SYSTEM_PROMPT, MAX_MESSAGES } from "../config.js";
 import { findOrders, getOrderStatus, checkReturnEligibility, createReturn, createTicket } from "../orders.js";
 import { model, noThinking } from "./model.js";

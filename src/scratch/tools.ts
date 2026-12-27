@@ -2,7 +2,7 @@
 // Same pattern as Ep 2, just more tools. agent.ts only has to care about the loop.
 
 import type { ToolCall } from "./llm.js";
-import { getOrderStatus, findOrders, checkReturnEligibility, createReturn } from "./orders.js";
+import { getOrderStatus, findOrders, checkReturnEligibility, createReturn } from "../orders.js";
 
 // ── Break-it switches for the episode (flip one, save, ask again) ──────────
 export const BREAK = {

@@ -5,7 +5,7 @@
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
-import type { Emit } from "../llm.js";
+import type { Emit } from "../scratch/llm.js";
 import { SYSTEM_PROMPT } from "../config.js";
 import { findOrders } from "../orders.js";
 import { model } from "./model.js";
