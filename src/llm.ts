@@ -115,10 +115,11 @@ export type StreamOptions = {
   onThinking?: (piece: string) => void; // the model's reasoning, if it sends it
   signal?: AbortSignal; // abort → the provider stops generating
   think?: boolean; // Ep 5: false = skip the thinking step
+  json?: boolean; // Ep 6: valid JSON only (for a streamed plan)
 };
 
 export async function chatStream(messages: Message[], tools: object[] | undefined, options: StreamOptions = {}) {
-  const { onToken = () => {}, onThinking = () => {}, signal, think } = options;
+  const { onToken = () => {}, onThinking = () => {}, signal, think, json } = options;
   const response = await fetch(provider.url, {
     method: "POST",
     headers: {
@@ -129,7 +130,7 @@ export async function chatStream(messages: Message[], tools: object[] | undefine
       model: MODEL,
       messages,
       ...(tools?.length ? { tools } : {}),
-      ...extras({ think }),
+      ...extras({ think, json }),
       stream: true,
       stream_options: { include_usage: true }, // token counts arrive in the LAST chunk
     }),
@@ -214,5 +215,8 @@ export type AgentEvent =
   | { type: "tool_call"; name: string; args: string }
   | { type: "tool_result"; name: string; ok: boolean }
   | { type: "route"; path: string } // Ep 5: which path the router picked
-  | { type: "step"; name: string; args: string }; // Ep 5: a workflow step run by our code
+  | { type: "step"; name: string; args: string } // Ep 5: a workflow step run by our code
+  | { type: "plan"; round: number; steps: { tool: string; args: object; why?: string }[] } // Ep 6: the LLM's plan
+  | { type: "plan_step"; index: number; ok: boolean } // Ep 6: our code ran step N of the plan
+  | { type: "critique"; ok: boolean; fix?: string[] }; // Ep 6: the critic's verdict on a draft
 export type Emit = (event: AgentEvent) => void;
