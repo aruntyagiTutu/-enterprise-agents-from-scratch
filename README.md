@@ -16,6 +16,14 @@ npm run studio            # Mastra Studio → http://localhost:4111
 
 Requires Node.js 20+.
 
+**Policy answers (S2 Ep 1+)** need two free, local extras, set up once:
+```bash
+ollama pull nomic-embed-text      # the embedding model (~270 MB)
+docker run -d --name shopassist-pg -e POSTGRES_PASSWORD=shopassist \
+  -p 5433:5432 pgvector/pgvector:pg17    # Postgres with pgvector
+```
+`DATABASE_URL` is already in `.env.example`. Embeddings always run on Ollama, whatever `LLM_PROVIDER` says. Without these, the chat still works; only policy questions fail.
+
 You get a chat page, plus a panel showing **exactly what was sent to the LLM** on each turn.
 
 ## Run It Free: Pick Any LLM
@@ -56,6 +64,7 @@ Small local models are less capable than hosted ones, especially for tool callin
 | `s1-ep05` | Refactor a feature into a workflow | A router (JSON mode), return and status workflows, the agent as the default route |
 | `s1-ep06` | Complex complaint: plan and reflect | Plan-and-execute with re-planning, handoff tickets, a checklist critic |
 | `s1-ep07` | ShopAssist on Mastra | The same agent rebuilt on Mastra, next to the hand-built one: zod tools, Memory, structured output, a workflow, Studio |
+| `s2-ep01` | Answer questions from policies (RAG) | A `policy` route: chunk the docs (`@mastra/rag`), embed with `nomic-embed-text`, store and search in pgvector (`@mastra/pg`), answer only from the top chunks |
 
 Check out any episode (in Ep 1-6 the agent files were directly in `src/`; from Ep 7 they're in `src/scratch/`):
 
@@ -77,12 +86,19 @@ src/
     tools.ts      tool definitions + runTool()
 
   mastra/         ← the Mastra agent (Ep 7+)
-    agent.ts      the file each episode changes from Ep 7 on
+    agent.ts      the file each episode changes: the agent, the router, the routes (+ policy RAG from S2 Ep 1)
+    tools.ts      the order tools (zod)
+    memory.ts     Mastra memory, shared by every route
+    workflows.ts  the return workflow
+    writer.ts     turns facts into a friendly answer
+    plan-reflect.ts  planner + critic for messages with several problems
     model.ts      the same .env provider switch, for Mastra
     spy.ts        wraps fetch so the "What the LLM received" panel works with Mastra too
     index.ts      registers the agent for Mastra Studio (npm run studio)
 public/
   index.html      chat page + "What the LLM received" panel (plumbing)
+docs/
+  policies/       UrbanKart's returns, shipping and warranty policies (what RAG searches)
 ```
 
 `npm start` runs in watch mode, so edit `src/mastra/agent.ts` (or `src/scratch/agent.ts` with `AGENT=scratch`), save, refresh the browser.

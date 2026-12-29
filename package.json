@@ -20,6 +20,8 @@
     "@mastra/core": "^1.91.0",
     "@mastra/memory": "^1.45.0",
     "@mastra/observability": "^1.25.3",
+    "@mastra/pg": "^1.41.1",
+    "@mastra/rag": "^2.8.4",
     "zod": "^4.6.7"
   }
 }

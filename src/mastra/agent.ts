@@ -1,58 +1,23 @@
-// ShopAssist on Mastra (end of Ep 7). Same behaviour as the hand-built agent in ../scratch/agent.ts:
-// a router in front, workflows for the common cases, plan-and-execute + a critic for messages
-// with several problems, and an agent as the safety net. All paths share one Mastra memory.
-// What changed: Mastra owns the LLM calls, the tool loop, tool checks (zod) and memory.
-// Ep 7 Step 6 added installSpy(): our "What the LLM received" panel works again.
 import { Agent } from "@mastra/core/agent";
-import { createTool } from "@mastra/core/tools";
-import { createWorkflow, createStep } from "@mastra/core/workflows";
-import { Memory } from "@mastra/memory";
-import { InMemoryStore } from "@mastra/core/storage";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { MDocument } from "@mastra/rag";
+import { PgVector } from "@mastra/pg";
 import type { Emit } from "../scratch/llm.js";
-import { SYSTEM_PROMPT, MAX_MESSAGES } from "../config.js";
-import { findOrders, getOrderStatus, checkReturnEligibility, createReturn, createTicket } from "../orders.js";
+import { SYSTEM_PROMPT } from "../config.js";
+import { getOrderStatus } from "../orders.js";
 import { model, noThinking } from "./model.js";
 import { installSpy, spyDone } from "./spy.js";
+import { tools, hasError } from "./tools.js";
+import { memory, conversation, remember } from "./memory.js";
+import { runReturnWorkflow } from "./workflows.js";
+import { write } from "./writer.js";
+import { planAndExecute } from "./plan-reflect.js";
+
+export { returnWorkflow } from "./workflows.js"; // for Mastra Studio (index.ts)
+export { resetMemory } from "./memory.js"; // for the chat page's "New chat" button
 
 installSpy(); // keeps the "What the LLM received" panel working
-
-// ─── Tools: zod replaces the JSON schema AND the checks in runTool ────────────
-const orderId = z.string().regex(/^UK-\d{4}$/i, "An order ID looks like UK-1234").describe("Order ID like UK-1234. Must come from the customer or from find_orders. Never make one up.");
-
-const find_orders = createTool({
-  id: "find_orders",
-  description: "List a customer's orders (order IDs, items, status) by their name. Call this FIRST when the customer talks about something they bought but hasn't given an order ID.",
-  inputSchema: z.object({ customer_name: z.string().min(1).describe("The customer's first name") }),
-  execute: async ({ customer_name }) => findOrders(customer_name),
-});
-
-const get_order_status = createTool({
-  id: "get_order_status",
-  description: "Look up an order by its ID. Returns status, items and delivery date.",
-  inputSchema: z.object({ order_id: orderId }),
-  execute: async ({ order_id }) => getOrderStatus(order_id.toUpperCase()),
-});
-
-const check_return_eligibility = createTool({
-  id: "check_return_eligibility",
-  description: "Check if an order can still be returned (30-day window, delivered).",
-  inputSchema: z.object({ order_id: orderId }),
-  execute: async ({ order_id }) => checkReturnEligibility(order_id.toUpperCase()),
-});
-
-const create_return = createTool({
-  id: "create_return",
-  description: "Create a return. Only after check_return_eligibility said yes AND the customer confirmed.",
-  inputSchema: z.object({ order_id: orderId, item: z.string(), reason: z.string() }),
-  execute: async ({ order_id, item, reason }) => createReturn(order_id.toUpperCase(), item, reason),
-});
-
-// ─── Memory: replaces our history array and trimHistory ───────────────────────
-const memory = new Memory({ storage: new InMemoryStore(), options: { lastMessages: MAX_MESSAGES } });
-let thread = randomUUID(); // one conversation; a new id = a fresh memory
-const resource = "customer";
 
 // ─── The agent: replaces llm.ts and our whole THINK → ACT → OBSERVE loop ──────
 export const shopAssist = new Agent({
@@ -60,7 +25,7 @@ export const shopAssist = new Agent({
   name: "ShopAssist",
   instructions: SYSTEM_PROMPT,
   model,
-  tools: { find_orders, get_order_status, check_return_eligibility, create_return },
+  tools,
   memory,
 });
 
@@ -75,6 +40,12 @@ export async function agent(userMessage: string, emit: Emit = () => {}, signal?:
   } else if (route.intent === "complex") {
     emit({ type: "route", path: "plan-and-execute" });
     text = await planAndExecute(userMessage, emit, signal);
+  } else if (route.intent === "policy") {
+    emit({ type: "route", path: "rag: policies" });
+    const hits = await searchPolicies(userMessage);
+    emit({ type: "step", name: "searchPolicies", args: showHits(hits) });
+    const policies = hits.map((h) => `[from ${h.source}]\n${h.text}`).join("\n\n");
+    text = await answerFromPolicies(userMessage, policies || "(no matching policy found)", emit, signal);
   } else if (route.intent === "order_status" && route.orderId) {
     emit({ type: "route", path: "workflow: order status" });
     emit({ type: "step", name: "getOrderStatus", args: route.orderId });
@@ -86,14 +57,14 @@ export async function agent(userMessage: string, emit: Emit = () => {}, signal?:
     return { text };
   }
 
-  await remember(userMessage, text); // the routes write to the same memory, through Mastra's API
+  await remember(userMessage, text); // the routes write to the same memory
   await spyDone();
   return { text };
 }
 
 // The Ep 4 agent, now 10 lines: Mastra runs the loop. We only translate its stream into our events.
 async function runAgent(userMessage: string, emit: Emit, signal?: AbortSignal) {
-  const stream = await shopAssist.stream(userMessage, { memory: { thread, resource }, maxSteps: 5, abortSignal: signal });
+  const stream = await shopAssist.stream(userMessage, { memory: conversation(), maxSteps: 5, abortSignal: signal });
   for await (const chunk of stream.fullStream) {
     if (chunk.type === "reasoning-delta") emit({ type: "thinking", text: chunk.payload.text });
     if (chunk.type === "text-delta") emit({ type: "token", text: chunk.payload.text });
@@ -104,21 +75,9 @@ async function runAgent(userMessage: string, emit: Emit, signal?: AbortSignal) {
   return stream.text;
 }
 
-const hasError = (x: unknown) => !!x && typeof x === "object" && "error" in x;
-
-async function remember(userMessage: string, reply: string) {
-  if (!(await memory.getThreadById({ threadId: thread }))) await memory.createThread({ threadId: thread, resourceId: resource });
-  const now = Date.now();
-  const msg = (role: "user" | "assistant", text: string, at: number) => ({
-    id: randomUUID(), role, createdAt: new Date(at), threadId: thread, resourceId: resource,
-    content: { format: 2 as const, parts: [{ type: "text" as const, text }] },
-  });
-  await memory.saveMessages({ messages: [msg("user", userMessage, now - 1), msg("assistant", reply, now)] });
-}
-
 // ─── The router: structured output replaces "Reply with JSON only" + JSON.parse + try/catch ──
 const Route = z.object({
-  intent: z.enum(["return", "order_status", "complex", "other"]),
+  intent: z.enum(["return", "order_status", "complex", "policy", "other"]),
   customerName: z.string().nullable(),
   orderId: z.string().nullable(),
 });
@@ -131,8 +90,10 @@ const routerAgent = new Agent({
 - "return": they want to return or send back ONE thing.
 - "order_status": they ask where ONE order is, and give its order ID.
 - "complex": TWO OR MORE problems or questions (for example a return AND a delivery question), even if one of them is a return.
-- "other": anything else (greetings, what did I order, questions about the chat, store questions).
-Count the customer's problems or questions first.`,
+- "policy": a general question about the store's rules, like "can I return swimwear?", refund times, delivery options and prices, warranty. Not about one of their own orders.
+- "other": anything else (greetings, what did I order, questions about the chat).
+Count the customer's problems or questions first.
+customerName and orderId: only if the customer wrote them, otherwise null.`,
   model,
 });
 
@@ -145,180 +106,94 @@ async function router(userMessage: string): Promise<z.infer<typeof Route>> {
   }
 }
 
-// ─── Workflow: the return chain from Ep 5, as Mastra steps ────────────────────
-const Orders = z.object({ orders: z.array(z.object({ orderId: z.string(), items: z.array(z.string()) })) });
+// ─── Policies (S2 Ep 1): answer store questions from docs/policies/, not from the model's memory ──
+const POLICY_DIR = "docs/policies";
 
-const findStep = createStep({
-  id: "find-orders",
-  inputSchema: z.object({ name: z.string() }),
-  outputSchema: Orders,
-  execute: async ({ inputData }) => {
-    const found = findOrders(inputData.name);
-    return { orders: "error" in found ? [] : found.orders };
-  },
-});
+// Embeddings: text → 768 numbers. Always Ollama, whatever LLM_PROVIDER says (Groq has no embeddings).
+// The chat model can change; the embedding model must not, or old vectors stop matching new questions.
+const EMBED_URL = "http://localhost:11434/v1/embeddings";
+const EMBED_MODEL = "nomic-embed-text";
 
-const eligibilityStep = createStep({
-  id: "check-eligibility",
-  inputSchema: Orders,
-  outputSchema: z.object({ facts: z.array(z.any()) }),
-  execute: async ({ inputData }) => ({
-    facts: inputData.orders.map((o) => ({ items: o.items, ...checkReturnEligibility(o.orderId) })),
-  }),
-});
-
-export const returnWorkflow = createWorkflow({
-  id: "return",
-  inputSchema: z.object({ name: z.string() }),
-  outputSchema: z.object({ facts: z.array(z.any()) }),
-})
-  .then(findStep)
-  .then(eligibilityStep)
-  .commit();
-
-async function runReturnWorkflow(name: string, emit: Emit) {
-  emit({ type: "step", name: "workflow: find-orders → check-eligibility", args: name });
-  const run = await returnWorkflow.createRun();
-  const result = await run.start({ inputData: { name } });
-  if (result.status !== "success" || result.result.facts.length === 0) return null; // gate: no LLM needed
-  return result.result.facts;
+async function embed(texts: string[]): Promise<number[][]> {
+  const res = await fetch(EMBED_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: EMBED_MODEL, input: texts }),
+  });
+  if (!res.ok) throw new Error(`embeddings failed (${res.status}): is Ollama running? ollama pull ${EMBED_MODEL}`);
+  const json = (await res.json()) as { data: { embedding: number[] }[] };
+  return json.data.map((d) => d.embedding);
 }
 
-// The writer: turns facts into a friendly answer. No tools, no memory, thinking off.
-const writer = new Agent({ id: "writer", name: "Writer", instructions: SYSTEM_PROMPT, model });
+// nomic-embed-text was trained with task prefixes: one for stored chunks, one for questions.
+const DOC = "search_document: ", QUERY = "search_query: ";
 
-async function write(userMessage: string, facts: unknown, emit: Emit, signal?: AbortSignal, redo?: { draft: string; fix?: string[] }) {
-  const fixNote = redo ? `\n\nYour previous draft:\n${redo.draft}\n\nA reviewer found these problems. Fix them, and keep everything else that was right:\n- ${(redo.fix ?? []).join("\n- ")}` : "";
-  const stream = await writer.stream(`${userMessage}\n\nFacts from our system:\n${JSON.stringify(facts)}\n\nAnswer using only these facts.${fixNote}`, { abortSignal: signal, ...noThinking });
+// Chunking: one topic per piece. Our docs are Markdown, so we cut at the headings.
+type Chunk = { text: string; source: string };
+
+async function chunkPolicies(): Promise<Chunk[]> {
+  const chunks: Chunk[] = [];
+  for (const file of readdirSync(POLICY_DIR)) {
+    const doc = MDocument.fromMarkdown(readFileSync(`${POLICY_DIR}/${file}`, "utf8"));
+    const pieces = await doc.chunk({ strategy: "markdown", maxSize: 600, overlap: 50 });
+    for (const p of pieces) chunks.push({ text: p.text, source: file });
+  }
+  return chunks;
+}
+
+// The vectors now live in Postgres (pgvector). Same maths as our cosine, with an index, for millions of rows.
+const store = new PgVector({
+  id: "policies",
+  connectionString: process.env.DATABASE_URL ?? "postgresql://postgres:shopassist@localhost:5433/postgres",
+});
+const INDEX = "policies";
+
+// A safety net, not the fix: right answers score ~0.66+, gift wrapping 0.625, the weather 0.554.
+const MIN_SCORE = 0.6;
+
+// INGEST (once per start): chunk → embed → store. Starts clean, so a restart = a fresh index.
+let ready: Promise<boolean> | undefined;
+
+async function ingest() {
+  const chunks = await chunkPolicies();
+  const vectors = await embed(chunks.map((c) => DOC + c.text));
+  await store.deleteIndex({ indexName: INDEX }).catch(() => {}); // nothing to delete on the first run
+  await store.createIndex({ indexName: INDEX, dimension: vectors[0].length });
+  await store.upsert({ indexName: INDEX, vectors, metadata: chunks }); // metadata = { text, source }
+  console.log(`ingested ${chunks.length} chunks into pgvector, ${vectors[0].length} numbers each`);
+}
+
+// Start ingesting when the server starts (in the background), so it's ready before the first question.
+// If Docker or Ollama is down, the server still starts and the next policy question tries again.
+const startIngest = () =>
+  (ready = ingest().then(() => true, (err) => { console.error(`policy ingest failed: ${err.message || err.cause?.code}`); ready = undefined; return false; }));
+startIngest();
+
+// QUERY (every question): embed the question → pgvector finds the closest chunks.
+async function searchPolicies(question: string, topK = 3) {
+  if (!(await (ready ?? startIngest()))) throw new Error("the policies aren't ingested yet (are Docker and Ollama running?)");
+  const [queryVector] = await embed([QUERY + question]);
+  const results = await store.query({ indexName: INDEX, queryVector, topK, minScore: MIN_SCORE });
+  const hits = results.map((r) => ({ text: String(r.metadata?.text), source: String(r.metadata?.source), score: r.score }));
+  for (const h of hits) console.log(`  ${h.score.toFixed(3)}  ${h.source.padEnd(12)} ${h.text.split("\n")[0]}`);
+  return hits;
+}
+
+const showHits = (hits: { source: string; score: number }[]) =>
+  hits.map((h) => `${h.source.replace(".md", "")} ${h.score.toFixed(3)}`).join(", ") || "nothing close enough";
+
+const policyWriter = new Agent({
+  id: "policy-writer",
+  name: "PolicyWriter",
+  instructions: `You are ShopAssist, the customer support assistant for UrbanKart, an online clothing store.
+Answer the customer's question using ONLY the policy text you are given, and say which policy it comes from.
+If the answer isn't in the policy text, say you don't know and offer to connect them to a human. Never guess.
+Be friendly and brief (2-4 sentences), in plain text (no markdown).`,
+  model,
+});
+
+async function answerFromPolicies(userMessage: string, policies: string, emit: Emit, signal?: AbortSignal) {
+  const stream = await policyWriter.stream(`Policy text:\n${policies}\n\nCustomer's question: ${userMessage}`, { abortSignal: signal, ...noThinking });
   for await (const piece of stream.textStream) emit({ type: "token", text: piece });
   return stream.text;
-}
-
-// ─── Plan-and-execute (Ep 6): the pattern is still ours, the plan is now a zod schema ──
-const TOOL_NAMES = ["find_orders", "get_order_status", "check_return_eligibility", "handoff"] as const;
-const Plan = z.object({
-  steps: z.array(z.object({ tool: z.enum(TOOL_NAMES), args: z.record(z.string(), z.string()), why: z.string() })),
-  done: z.boolean(),
-});
-type PlanStep = z.infer<typeof Plan>["steps"][number];
-type StepResult = { step: PlanStep; output: unknown };
-
-const planner = new Agent({
-  id: "planner",
-  name: "Planner",
-  instructions: `You plan how to solve a customer's message for UrbanKart, an online clothing store.
-Tools you can use:
-- find_orders {"customer_name": "..."}: the customer's orders (order IDs, items, status)
-- get_order_status {"order_id": "..."}: where an order is
-- check_return_eligibility {"order_id": "..."}: can it be returned
-- handoff {"issue": "..."}: give a problem to a human team (billing, double charges, damaged items, anything no tool can solve)
-Rules:
-- Cover EVERY problem in the message.
-- Never invent order IDs. If you need one, plan find_orders now and set "done": false. You will be asked again with the results.
-- Don't repeat steps that already have results.
-- "done": true when, after these steps, we will know enough to answer every problem.`,
-  model,
-});
-
-const MAX_ROUNDS = 3;
-const MAX_PLAN_STEPS = 6;
-
-async function planAndExecute(userMessage: string, emit: Emit, signal?: AbortSignal) {
-  const results: StepResult[] = [];
-
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
-    const plan = await makePlan(userMessage, results, emit, signal); // PLAN (thinking on)
-    const ran = new Set(results.map((r) => key(r.step)));
-    const steps = plan.steps.slice(0, MAX_PLAN_STEPS).filter((step) => !ran.has(key(step)));
-    if (steps.length === 0) break;
-    emit({ type: "plan", round, steps });
-
-    for (const [index, step] of steps.entries()) { // EXECUTE (our code, 0 tokens)
-      const output = await runStep(step);
-      emit({ type: "plan_step", index, ok: !hasError(output) });
-      results.push({ step, output });
-    }
-    if (plan.done) break;
-  }
-
-  const reply = await write(userMessage, results, emit, signal);
-  return reflect(userMessage, results, reply, emit, signal);
-}
-
-const key = (step: PlanStep) => step.tool + JSON.stringify(step.args ?? {}).toUpperCase();
-
-async function makePlan(userMessage: string, results: StepResult[], emit: Emit, signal?: AbortSignal) {
-  const sofar = results.length ? `\n\nResults so far:\n${JSON.stringify(results)}` : "";
-  try {
-    const stream = await planner.stream(userMessage + sofar, { structuredOutput: { schema: Plan }, abortSignal: signal });
-    for await (const chunk of stream.fullStream) {
-      if (chunk.type === "reasoning-delta") emit({ type: "thinking", text: chunk.payload.text });
-    }
-    return (await stream.object) ?? { steps: [], done: true };
-  } catch {
-    return { steps: [], done: true }; // a broken plan → the writer works with what we have
-  }
-}
-
-// The plan is data. zod already checked the tool names; Mastra tools check the arguments.
-async function runStep(step: PlanStep) {
-  if (step.tool === "handoff") return createTicket(step.args.issue ?? "customer problem");
-  const tool = { find_orders, get_order_status, check_return_eligibility }[step.tool] as unknown as {
-    inputSchema: z.ZodType;
-    execute: (input: unknown) => Promise<unknown>;
-  };
-  const args = tool.inputSchema.safeParse(step.args); // the same zod check the agent's tool calls get
-  if (!args.success) return { error: args.error.issues[0]?.message ?? "bad arguments" };
-  try {
-    return await tool.execute(args.data);
-  } catch (err) {
-    return { error: (err as Error).message };
-  }
-}
-
-// ─── Reflection (Ep 6): a checklist critic, max 2 fix rounds ──────────────────
-const Verdict = z.object({ ok: z.boolean(), fix: z.array(z.string()).optional() });
-
-const critic = new Agent({
-  id: "critic",
-  name: "Critic",
-  instructions: `You review a customer support reply before it is sent. Checklist:
-1. It answers EVERY problem in the customer's message.
-2. It uses only facts from the tool results (no invented dates, IDs or promises).
-3. It gives the customer every ID they need (order IDs, ticket IDs).
-4. Calm and sorry in tone. Plain text, short.
-Only report problems from this checklist. Don't nitpick style.
-If it passes, ok is true. If not, ok is false and fix lists what is wrong, in a few words each.`,
-  model,
-});
-
-const MAX_FIXES = 2;
-
-async function reflect(userMessage: string, results: StepResult[], reply: string, emit: Emit, signal?: AbortSignal) {
-  for (let round = 1; round <= MAX_FIXES; round++) {
-    const verdict = await critique(userMessage, results, reply, emit, signal);
-    emit({ type: "critique", ok: verdict.ok, fix: verdict.fix });
-    if (verdict.ok) break;
-    reply = await write(userMessage, results, emit, signal, { draft: reply, fix: verdict.fix });
-  }
-  return reply;
-}
-
-async function critique(userMessage: string, results: StepResult[], reply: string, emit: Emit, signal?: AbortSignal) {
-  try {
-    const stream = await critic.stream(
-      `Customer's message:\n${userMessage}\n\nTool results:\n${JSON.stringify(results)}\n\nReply to review:\n${reply}`,
-      { structuredOutput: { schema: Verdict }, abortSignal: signal }, // thinking on: judging is a real decision
-    );
-    for await (const chunk of stream.fullStream) {
-      if (chunk.type === "reasoning-delta") emit({ type: "thinking", text: chunk.payload.text });
-    }
-    return (await stream.object) ?? { ok: true };
-  } catch {
-    return { ok: true }; // a broken critic must not block the reply
-  }
-}
-
-export function resetMemory() {
-  thread = randomUUID(); // a new conversation; the old one stays in storage, unused
 }
