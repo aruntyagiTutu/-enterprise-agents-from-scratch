@@ -1,5 +1,6 @@
 // Ep 6 on Mastra: plan-and-execute + a checklist critic, for messages with several problems.
 // Moved out of agent.ts in S2 Ep 1, because it doesn't change any more.
+// S2 Ep 2: agent.ts can hand the planner more tools (planAndExecute's last argument), like search_policies.
 import { Agent } from "@mastra/core/agent";
 import { z } from "zod";
 import type { Emit } from "../scratch/llm.js";
@@ -9,46 +10,65 @@ import { find_orders, get_order_status, check_return_eligibility, hasError } fro
 import { write } from "./writer.js";
 
 // ─── Plan-and-execute (Ep 6): the pattern is still ours, the plan is now a zod schema ──
-const TOOL_NAMES = ["find_orders", "get_order_status", "check_return_eligibility", "handoff"] as const;
-const Plan = z.object({
-  steps: z.array(z.object({ tool: z.enum(TOOL_NAMES), args: z.record(z.string(), z.string()), why: z.string() })),
-  done: z.boolean(),
-});
-type PlanStep = z.infer<typeof Plan>["steps"][number];
+const ORDER_TOOLS = { find_orders, get_order_status, check_return_eligibility };
+type Tools = Record<string, { description: string; inputSchema?: unknown; execute?: unknown }>;
+
+const planSchema = (names: string[]) =>
+  z.object({
+    steps: z.array(z.object({ tool: z.enum(names as [string, ...string[]]), args: z.record(z.string(), z.string()), why: z.string() })),
+    done: z.boolean(),
+  });
+type PlanStep = { tool: string; args: Record<string, string>; why: string };
 type StepResult = { step: PlanStep; output: unknown };
 
-const planner = new Agent({
-  id: "planner",
-  name: "Planner",
-  instructions: `You plan how to solve a customer's message for UrbanKart, an online clothing store.
+// A planner line for an extra tool, from its own zod schema: - search_policies {"query": "..."}: <description>
+function toolLine(id: string, tool: Tools[string]) {
+  const shape = (tool.inputSchema as z.ZodObject<z.ZodRawShape> | undefined)?.shape ?? {};
+  const args = Object.entries(shape).map(([key, s]) => {
+    let inner = s as z.ZodType;
+    while (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+    const value = inner instanceof z.ZodEnum ? (inner.options as string[]).join(" | ") : "...";
+    return `"${key}": "${value}"${s instanceof z.ZodOptional ? " (optional)" : ""}`;
+  });
+  return `- ${id} {${args.join(", ")}}: ${tool.description}`;
+}
+
+const makePlanner = (extraTools: Tools) =>
+  new Agent({
+    id: "planner",
+    name: "Planner",
+    instructions: `You plan how to solve a customer's message for UrbanKart, an online clothing store.
 Tools you can use:
 - find_orders {"customer_name": "..."}: the customer's orders (order IDs, items, status)
 - get_order_status {"order_id": "..."}: where an order is
 - check_return_eligibility {"order_id": "..."}: can it be returned
 - handoff {"issue": "..."}: give a problem to a human team (billing, double charges, damaged items, anything no tool can solve)
-Rules:
+${Object.entries(extraTools).map(([id, tool]) => toolLine(id, tool) + "\n").join("")}Rules:
 - Cover EVERY problem in the message.
 - Never invent order IDs. If you need one, plan find_orders now and set "done": false. You will be asked again with the results.
 - Don't repeat steps that already have results.
 - "done": true when, after these steps, we will know enough to answer every problem.`,
-  model,
-});
+    model,
+  });
 
 const MAX_ROUNDS = 3;
 const MAX_PLAN_STEPS = 6;
 
-export async function planAndExecute(userMessage: string, emit: Emit, signal?: AbortSignal) {
+export async function planAndExecute(userMessage: string, emit: Emit, signal?: AbortSignal, extraTools: Tools = {}) {
   const results: StepResult[] = [];
+  const tools = { ...ORDER_TOOLS, ...extraTools } as Tools;
+  const planner = makePlanner(extraTools);
+  const Plan = planSchema([...Object.keys(tools), "handoff"]);
 
   for (let round = 1; round <= MAX_ROUNDS; round++) {
-    const plan = await makePlan(userMessage, results, emit, signal); // PLAN (thinking on)
+    const plan = await makePlan(planner, Plan, userMessage, results, emit, signal); // PLAN (thinking on)
     const ran = new Set(results.map((r) => key(r.step)));
     const steps = plan.steps.slice(0, MAX_PLAN_STEPS).filter((step) => !ran.has(key(step)));
     if (steps.length === 0) break;
     emit({ type: "plan", round, steps });
 
     for (const [index, step] of steps.entries()) { // EXECUTE (our code, 0 tokens)
-      const output = await runStep(step);
+      const output = await runStep(step, tools);
       emit({ type: "plan_step", index, ok: !hasError(output) });
       results.push({ step, output });
     }
@@ -61,7 +81,7 @@ export async function planAndExecute(userMessage: string, emit: Emit, signal?: A
 
 const key = (step: PlanStep) => step.tool + JSON.stringify(step.args ?? {}).toUpperCase();
 
-async function makePlan(userMessage: string, results: StepResult[], emit: Emit, signal?: AbortSignal) {
+async function makePlan(planner: Agent, Plan: ReturnType<typeof planSchema>, userMessage: string, results: StepResult[], emit: Emit, signal?: AbortSignal) {
   const sofar = results.length ? `\n\nResults so far:\n${JSON.stringify(results)}` : "";
   try {
     const stream = await planner.stream(userMessage + sofar, { structuredOutput: { schema: Plan }, abortSignal: signal });
@@ -75,9 +95,9 @@ async function makePlan(userMessage: string, results: StepResult[], emit: Emit, 
 }
 
 // The plan is data. zod already checked the tool names; Mastra tools check the arguments.
-async function runStep(step: PlanStep) {
+async function runStep(step: PlanStep, tools: Tools) {
   if (step.tool === "handoff") return createTicket(step.args.issue ?? "customer problem");
-  const tool = { find_orders, get_order_status, check_return_eligibility }[step.tool] as unknown as {
+  const tool = tools[step.tool] as unknown as {
     inputSchema: z.ZodType;
     execute: (input: unknown) => Promise<unknown>;
   };

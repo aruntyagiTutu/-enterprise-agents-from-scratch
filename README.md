@@ -65,6 +65,7 @@ Small local models are less capable than hosted ones, especially for tool callin
 | `s1-ep06` | Complex complaint: plan and reflect | Plan-and-execute with re-planning, handoff tickets, a checklist critic |
 | `s1-ep07` | ShopAssist on Mastra | The same agent rebuilt on Mastra, next to the hand-built one: zod tools, Memory, structured output, a workflow, Studio |
 | `s2-ep01` | Answer questions from policies (RAG) | A `policy` route: chunk the docs (`@mastra/rag`), embed with `nomic-embed-text`, store and search in pgvector (`@mastra/pg`), answer only from the top chunks |
+| `s2-ep02` | ShopAssist decides when and how to search (agentic RAG) | `search_policies` becomes a tool for the agent and the planner (the model writes the query and searches again if needed), metadata filters (and why the model shouldn't pick them), an LLM reranker: fetch 8, keep the best 3 |
 
 Check out any episode (in Ep 1-6 the agent files were directly in `src/`; from Ep 7 they're in `src/scratch/`):
 
@@ -77,7 +78,7 @@ git checkout s1-ep01
 ```
 src/
   orders.ts       fake order database + order/return/ticket functions (shared by both agents)
-  config.ts       system prompt, memory size (shared)
+  config.ts       system prompts (SYSTEM_PROMPT for scratch, AGENT_PROMPT without store facts for Mastra), memory size
   server.ts       tiny web server; AGENT=mastra (default) or AGENT=scratch picks the agent
 
   scratch/        ← the hand-built agent (Ep 1-6), frozen at tag s1-ep06
@@ -86,12 +87,12 @@ src/
     tools.ts      tool definitions + runTool()
 
   mastra/         ← the Mastra agent (Ep 7+)
-    agent.ts      the file each episode changes: the agent, the router, the routes (+ policy RAG from S2 Ep 1)
+    agent.ts      the file each episode changes: the agent, the router, the routes (+ policy search: RAG in S2 Ep 1, the search_policies tool and reranker in S2 Ep 2)
     tools.ts      the order tools (zod)
     memory.ts     Mastra memory, shared by every route
     workflows.ts  the return workflow
     writer.ts     turns facts into a friendly answer
-    plan-reflect.ts  planner + critic for messages with several problems
+    plan-reflect.ts  planner + critic for messages with several problems (agent.ts can hand it extra tools)
     model.ts      the same .env provider switch, for Mastra
     spy.ts        wraps fetch so the "What the LLM received" panel works with Mastra too
     index.ts      registers the agent for Mastra Studio (npm run studio)
