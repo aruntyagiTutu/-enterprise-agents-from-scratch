@@ -1,10 +1,11 @@
 import { Agent } from "@mastra/core/agent";
+import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { readFileSync, readdirSync } from "node:fs";
 import { MDocument } from "@mastra/rag";
 import { PgVector } from "@mastra/pg";
 import type { Emit } from "../scratch/llm.js";
-import { SYSTEM_PROMPT } from "../config.js";
+import { AGENT_PROMPT } from "../config.js";
 import { getOrderStatus } from "../orders.js";
 import { model, noThinking } from "./model.js";
 import { installSpy, spyDone } from "./spy.js";
@@ -19,13 +20,35 @@ export { resetMemory } from "./memory.js"; // for the chat page's "New chat" but
 
 installSpy(); // keeps the "What the LLM received" panel working
 
+// ─── S2 Ep 2: search is a tool now. The agent decides whether, what and how often to search ──
+export const search_policies = createTool({
+  id: "search_policies",
+  description: "Search UrbanKart's policy documents (returns, refunds, delivery, warranty, damaged items). Returns the most relevant passages. Use it for ANY question about store rules, and answer only from what it returns.",
+  inputSchema: z.object({
+    query: z.string().describe("What to look for, as a short standalone question. Include details from the conversation (item, payment method, country)."),
+  }),
+  execute: async ({ query }) => {
+    const hits = await searchPolicies(query); // wide search + reranker. The model no longer picks a filter.
+    return hits.length ? hits.map((h) => ({ source: h.source, text: h.text })) : { result: "nothing relevant found" };
+  },
+});
+
+// The store facts are gone from the prompt (AGENT_PROMPT). If they're there, the agent answers from them instead of searching.
+const SEARCH_RULES = `
+- You don't know UrbanKart's rules by heart. For anything about returns, refunds, delivery, warranty or damaged items, call search_policies and answer only from what it returns.
+- One message can need both: order tools for the facts about their order, search_policies for the rules.
+- If the order tools say no (for example the return window has closed), search the policies for other options before you answer.
+- If the results don't answer the question, search again with different words.
+- Never state a rule, time limit or price that search_policies didn't give you in this conversation. Not even "usually".
+- Never end your reply with "let me check" or "I'll look into it": call the tool now, then answer.`;
+
 // ─── The agent: replaces llm.ts and our whole THINK → ACT → OBSERVE loop ──────
 export const shopAssist = new Agent({
   id: "shopassist",
   name: "ShopAssist",
-  instructions: SYSTEM_PROMPT,
+  instructions: AGENT_PROMPT + SEARCH_RULES,
   model,
-  tools,
+  tools: { ...tools, search_policies },
   memory,
 });
 
@@ -39,18 +62,13 @@ export async function agent(userMessage: string, emit: Emit = () => {}, signal?:
     text = facts ? await write(userMessage, facts, emit, signal) : `I couldn't find any orders under the name ${route.customerName}. Could you share your order ID?`;
   } else if (route.intent === "complex") {
     emit({ type: "route", path: "plan-and-execute" });
-    text = await planAndExecute(userMessage, emit, signal);
-  } else if (route.intent === "policy") {
-    emit({ type: "route", path: "rag: policies" });
-    const hits = await searchPolicies(userMessage);
-    emit({ type: "step", name: "searchPolicies", args: showHits(hits) });
-    const policies = hits.map((h) => `[from ${h.source}]\n${h.text}`).join("\n\n");
-    text = await answerFromPolicies(userMessage, policies || "(no matching policy found)", emit, signal);
+    text = await planAndExecute(userMessage, emit, signal, { search_policies }); // the planner can search too
   } else if (route.intent === "order_status" && route.orderId) {
     emit({ type: "route", path: "workflow: order status" });
     emit({ type: "step", name: "getOrderStatus", args: route.orderId });
     text = await write(userMessage, getOrderStatus(route.orderId.toUpperCase()), emit, signal);
   } else {
+    // "policy" questions land here now: the agent searches with its own query, as often as it needs
     emit({ type: "route", path: "agent" });
     text = await runAgent(userMessage, emit, signal); // the agent saves the turn to memory itself
     await spyDone();
@@ -90,6 +108,7 @@ const routerAgent = new Agent({
 - "return": they want to return or send back ONE thing.
 - "order_status": they ask where ONE order is, and give its order ID.
 - "complex": TWO OR MORE problems or questions (for example a return AND a delivery question), even if one of them is a return.
+  Also "complex": something they bought is damaged, faulty or broken (it needs their order AND the warranty rules).
 - "policy": a general question about the store's rules, like "can I return swimwear?", refund times, delivery options and prices, warranty. Not about one of their own orders.
 - "other": anything else (greetings, what did I order, questions about the chat).
 Count the customer's problems or questions first.
@@ -148,9 +167,6 @@ const store = new PgVector({
 });
 const INDEX = "policies";
 
-// A safety net, not the fix: right answers score ~0.66+, gift wrapping 0.625, the weather 0.554.
-const MIN_SCORE = 0.6;
-
 // INGEST (once per start): chunk → embed → store. Starts clean, so a restart = a fresh index.
 let ready: Promise<boolean> | undefined;
 
@@ -169,31 +185,41 @@ const startIngest = () =>
   (ready = ingest().then(() => true, (err) => { console.error(`policy ingest failed: ${err.message || err.cause?.code}`); ready = undefined; return false; }));
 startIngest();
 
-// QUERY (every question): embed the question → pgvector finds the closest chunks.
-async function searchPolicies(question: string, topK = 3) {
+// QUERY (every question): fetch WIDE (8 by vector), then the reranker keeps the best 3.
+// policy = a metadata filter: only rows whose source is that file. Use it when OUR code knows the document.
+async function searchPolicies(question: string, keep = 3, policy?: string) {
   if (!(await (ready ?? startIngest()))) throw new Error("the policies aren't ingested yet (are Docker and Ollama running?)");
   const [queryVector] = await embed([QUERY + question]);
-  const results = await store.query({ indexName: INDEX, queryVector, topK, minScore: MIN_SCORE });
+  const filter = policy ? { source: `${policy}.md` } : undefined;
+  const results = await store.query({ indexName: INDEX, queryVector, topK: WIDE, filter }); // no minScore: the reranker judges now
   const hits = results.map((r) => ({ text: String(r.metadata?.text), source: String(r.metadata?.source), score: r.score }));
-  for (const h of hits) console.log(`  ${h.score.toFixed(3)}  ${h.source.padEnd(12)} ${h.text.split("\n")[0]}`);
-  return hits;
+  const best = await rerank(question, hits, keep);
+  console.log(`search "${question}"${policy ? ` [only ${policy}.md]` : ""}`);
+  hits.forEach((h, i) => console.log(`  ${best.includes(h) ? "✓" : " "} #${i + 1} ${h.score.toFixed(3)}  ${h.source.padEnd(12)} ${h.text.split("\n")[0]}`));
+  return best;
 }
 
-const showHits = (hits: { source: string; score: number }[]) =>
-  hits.map((h) => `${h.source.replace(".md", "")} ${h.score.toFixed(3)}`).join(", ") || "nothing close enough";
+// RERANK: vector search finds what SOUNDS similar. An LLM judge picks what actually ANSWERS.
+// (In production: a cross-encoder like bge-reranker or Cohere Rerank. Same idea, faster.)
+const WIDE = 8;
+const Ranked = z.object({ best: z.array(z.number()) });
 
-const policyWriter = new Agent({
-  id: "policy-writer",
-  name: "PolicyWriter",
-  instructions: `You are ShopAssist, the customer support assistant for UrbanKart, an online clothing store.
-Answer the customer's question using ONLY the policy text you are given, and say which policy it comes from.
-If the answer isn't in the policy text, say you don't know and offer to connect them to a human. Never guess.
-Be friendly and brief (2-4 sentences), in plain text (no markdown).`,
+const reranker = new Agent({
+  id: "reranker",
+  name: "Reranker",
+  instructions: `You judge which passages answer a customer's question. Read every passage.
+Return the numbers of the passages that best answer the question, best first.
+A passage that only shares words with the question is not an answer.`,
   model,
 });
 
-async function answerFromPolicies(userMessage: string, policies: string, emit: Emit, signal?: AbortSignal) {
-  const stream = await policyWriter.stream(`Policy text:\n${policies}\n\nCustomer's question: ${userMessage}`, { abortSignal: signal, ...noThinking });
-  for await (const piece of stream.textStream) emit({ type: "token", text: piece });
-  return stream.text;
+async function rerank<T extends { text: string; source: string }>(question: string, hits: T[], keep: number): Promise<T[]> {
+  const passages = hits.map((h, i) => `[${i}] (${h.source})\n${h.text}`).join("\n\n");
+  try {
+    const r = await reranker.generate(`Question: ${question}\n\nPassages:\n${passages}\n\nReturn the numbers of the ${keep} passages that best answer the question.`, { structuredOutput: { schema: Ranked }, ...noThinking });
+    const picked = [...new Set(r.object?.best ?? [])].map((i) => hits[i]).filter(Boolean).slice(0, keep);
+    return picked.length ? picked : hits.slice(0, keep);
+  } catch {
+    return hits.slice(0, keep); // a broken reranker → plain vector order
+  }
 }
