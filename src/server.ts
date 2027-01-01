@@ -9,6 +9,9 @@ import { callLog, MODEL, PROVIDER } from "./scratch/llm.js";
 const AGENT = process.env.AGENT === "scratch" ? "scratch" : "mastra";
 const agentFile = AGENT === "scratch" ? await import("./scratch/agent.js") : await import("./mastra/agent.js");
 
+// S2 Ep 3: ShopAssist's MCP server (src/mastra/mcp.ts) shares this port, at /mcp. Mastra agent only.
+const mcpFile = AGENT === "mastra" ? await import("./mastra/mcp.js") : undefined;
+
 const PORT = Number(process.env.PORT ?? 3000);
 const PAGE = new URL("../public/index.html", import.meta.url);
 
@@ -23,9 +26,33 @@ async function readBody(req: http.IncomingMessage) {
   return body ? JSON.parse(body) : {};
 }
 
+// S2 Ep 3: show what MCP clients send us. We copy the body as it streams in (startHTTP still reads it)
+// and print one line per JSON-RPC message: MCP ← tools/call get_order_status {"order_id":"UK-1002"}
+function logMcp(req: http.IncomingMessage) {
+  if (req.method !== "POST") return;
+  let raw = "";
+  req.on("data", (chunk) => (raw += chunk));
+  req.on("end", () => {
+    try {
+      for (const m of [JSON.parse(raw)].flat()) {
+        const p = m.params ?? {};
+        const what = m.method === "tools/call" ? `${p.name} ${JSON.stringify(p.arguments ?? {})}`
+          : m.method === "initialize" ? `(client: ${p.clientInfo?.name} ${p.clientInfo?.version ?? ""}, protocol ${p.protocolVersion})`
+          : m.method === "resources/read" ? p.uri : "";
+        console.log(`MCP ← ${m.method ?? "reply"} ${what}`.trimEnd());
+      }
+    } catch {}
+  });
+}
+
 http
   .createServer(async (req, res) => {
     try {
+      if (mcpFile && new URL(req.url ?? "/", "http://localhost").pathname === "/mcp") {
+        // MCP clients (MCP Inspector, other agents, Claude) talk JSON-RPC here; mcp.ts decides what they can use
+        logMcp(req); // S2 Ep 3: print every JSON-RPC message a client sends us, in this terminal
+        return await mcpFile.mcp.startHTTP({ url: new URL(req.url ?? "/mcp", `http://localhost:${PORT}`), httpPath: "/mcp", req, res });
+      }
       if (req.method === "GET" && req.url === "/") {
         res.writeHead(200, { "Content-Type": "text/html" });
         return res.end(await readFile(PAGE));
@@ -83,4 +110,5 @@ http
   })
   .listen(PORT, () => {
     console.log(`ShopAssist → http://localhost:${PORT}   (${AGENT} agent · ${PROVIDER} · ${MODEL})`);
+    if (mcpFile) console.log(`MCP server → http://localhost:${PORT}/mcp`);
   });

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { readFileSync, readdirSync } from "node:fs";
 import { MDocument } from "@mastra/rag";
 import { PgVector } from "@mastra/pg";
+import { MCPClient } from "@mastra/mcp";
 import type { Emit } from "../scratch/llm.js";
 import { AGENT_PROMPT } from "../config.js";
 import { getOrderStatus } from "../orders.js";
@@ -19,6 +20,14 @@ export { returnWorkflow } from "./workflows.js"; // for Mastra Studio (index.ts)
 export { resetMemory } from "./memory.js"; // for the chat page's "New chat" button
 
 installSpy(); // keeps the "What the LLM received" panel working
+
+// ─── S2 Ep 3: borrow tools from someone else's MCP server (the official time server) ──
+// The policy says Express arrives "next working day if ordered before 8pm". Now ShopAssist can know the time.
+const mcpClient = new MCPClient({
+  servers: { time: { command: "uvx", args: ["mcp-server-time", "--local-timezone=Europe/London"] } }, // a Python program, run by uvx
+});
+// One line turns the whole server into tools: time_get_current_time, time_convert_time, time_get_time_ago ({} if uvx is missing)
+const timeTools = await mcpClient.listTools();
 
 // ─── S2 Ep 2: search is a tool now. The agent decides whether, what and how often to search ──
 export const search_policies = createTool({
@@ -40,7 +49,9 @@ const SEARCH_RULES = `
 - If the order tools say no (for example the return window has closed), search the policies for other options before you answer.
 - If the results don't answer the question, search again with different words.
 - Never state a rule, time limit or price that search_policies didn't give you in this conversation. Not even "usually".
-- Never end your reply with "let me check" or "I'll look into it": call the tool now, then answer.`;
+- Never end your reply with "let me check" or "I'll look into it": call the tool now, then answer.
+- You don't know today's date or the time. If the answer depends on now ("right now", "today", a cutoff, a delivery date), call time_get_current_time with timezone Europe/London before you answer. Never assume the time.
+- For delivery times and cutoffs: search the policies first (Express is UK only), then check the time. A time the customer gives you from another country: convert it to UK time with time_convert_time.`;
 
 // ─── The agent: replaces llm.ts and our whole THINK → ACT → OBSERVE loop ──────
 export const shopAssist = new Agent({
@@ -48,7 +59,7 @@ export const shopAssist = new Agent({
   name: "ShopAssist",
   instructions: AGENT_PROMPT + SEARCH_RULES,
   model,
-  tools: { ...tools, search_policies },
+  tools: { ...tools, search_policies, ...timeTools }, // our own tools + the time server's tools
   memory,
 });
 
