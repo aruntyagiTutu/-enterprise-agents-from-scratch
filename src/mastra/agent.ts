@@ -53,6 +53,9 @@ const SEARCH_RULES = `
 - You don't know today's date or the time. If the answer depends on now ("right now", "today", a cutoff, a delivery date), call time_get_current_time with timezone Europe/London before you answer. Never assume the time.
 - For delivery times and cutoffs: search the policies first (Express is UK only), then check the time. A time the customer gives you from another country: convert it to UK time with time_convert_time.`;
 
+// ─── S2 Ep 4: a skill = a folder that teaches one procedure. Only its description is always in the prompt ──
+const SKILLS = ["./skills/handle-damaged-item"]; // a folder with SKILL.md (path from where npm start runs)
+
 // ─── The agent: replaces llm.ts and our whole THINK → ACT → OBSERVE loop ──────
 export const shopAssist = new Agent({
   id: "shopassist",
@@ -61,6 +64,7 @@ export const shopAssist = new Agent({
   model,
   tools: { ...tools, search_policies, ...timeTools }, // our own tools + the time server's tools
   memory,
+  skills: SKILLS, // Mastra adds the name + description to the system message, and 3 tools: skill, skill_read, skill_search
 });
 
 export async function agent(userMessage: string, emit: Emit = () => {}, signal?: AbortSignal) {
@@ -79,8 +83,8 @@ export async function agent(userMessage: string, emit: Emit = () => {}, signal?:
     emit({ type: "step", name: "getOrderStatus", args: route.orderId });
     text = await write(userMessage, getOrderStatus(route.orderId.toUpperCase()), emit, signal);
   } else {
-    // "policy" questions land here now: the agent searches with its own query, as often as it needs
-    emit({ type: "route", path: "agent" });
+    // "policy" and "damaged" land here: only this agent has the skill, so damaged items must come here
+    emit({ type: "route", path: route.intent === "damaged" ? "agent (damaged: has the skill)" : "agent" });
     text = await runAgent(userMessage, emit, signal); // the agent saves the turn to memory itself
     await spyDone();
     return { text };
@@ -106,7 +110,7 @@ async function runAgent(userMessage: string, emit: Emit, signal?: AbortSignal) {
 
 // ─── The router: structured output replaces "Reply with JSON only" + JSON.parse + try/catch ──
 const Route = z.object({
-  intent: z.enum(["return", "order_status", "complex", "policy", "other"]),
+  intent: z.enum(["damaged", "return", "order_status", "complex", "policy", "other"]),
   customerName: z.string().nullable(),
   orderId: z.string().nullable(),
 });
@@ -116,13 +120,13 @@ const routerAgent = new Agent({
   name: "Router",
   // The schema replaced our "Reply with JSON only: {...}" line, so each intent now needs its meaning in words.
   instructions: `Classify the customer's message.
-- "return": they want to return or send back ONE thing.
+- "damaged": something they bought arrived damaged, faulty or wrong, or broke, came apart or shrank later. Even if they ask to return it.
+- "return": they want to return or send back ONE thing, and nothing is wrong with it.
 - "order_status": they ask where ONE order is, and give its order ID.
 - "complex": TWO OR MORE problems or questions (for example a return AND a delivery question), even if one of them is a return.
-  Also "complex": something they bought is damaged, faulty or broken (it needs their order AND the warranty rules).
 - "policy": a general question about the store's rules, like "can I return swimwear?", refund times, delivery options and prices, warranty. Not about one of their own orders.
 - "other": anything else (greetings, what did I order, questions about the chat).
-Count the customer's problems or questions first.
+Check "damaged" first. Then count the customer's problems or questions.
 customerName and orderId: only if the customer wrote them, otherwise null.`,
   model,
 });
