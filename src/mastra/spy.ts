@@ -2,6 +2,7 @@
 // Mastra makes the LLM calls now, not our llm.ts, so callLog stays empty.
 // But in the end every framework still does an HTTP POST. We wrap fetch, read a copy of each
 // request and response, and put them in the same callLog the page already shows.
+// S2 Ep 3: also keep the tool list (name, description, schema), so the page can show what the model was offered.
 // Plumbing only, prebuilt.
 
 import { callLog, type Message } from "../scratch/llm.js";
@@ -27,6 +28,7 @@ export function installSpy() {
     const entry = {
       sent: (body.messages ?? []).map(plain) as Message[],
       tools: !!body.tools?.length,
+      toolList: (body.tools ?? []).map((t: any) => ({ name: t.function?.name, description: t.function?.description, parameters: t.function?.parameters })),
       reply: { role: "assistant", content: "" } as Extract<Message, { role: "assistant" }>,
       finishReason: "",
       inputTokens: 0,
